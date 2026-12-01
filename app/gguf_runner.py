@@ -20,7 +20,7 @@ from PIL import Image, ImageOps
 from gguf_engine import server_environment, server_executable
 from setup_backend import (
     GGUF_FULL_BATCH_MIB, GGUF_Q5, GGUF_PROJECTOR, GGUF_SERVER_PROJECTOR, MEMORY_ERROR,
-    gguf_environment, gguf_executable, gguf_device, gguf_model_name,
+    gguf_environment, gguf_executable, gguf_device, gguf_model_selection, gguf_weights_directory,
 )
 
 
@@ -29,9 +29,10 @@ def _prepare(image):
 
 
 class GGUFRunner:
-    def __init__(self, directory, model_name=None, device=None):
+    def __init__(self, directory, model_name=None, device=None, t4_cli=False):
         self.directory = Path(directory)
         self.model_name = model_name
+        self.t4_cli = t4_cli
         self.device = device
         self.process = None
         self.reader = None
@@ -45,7 +46,7 @@ class GGUFRunner:
         if self.process is not None and self.process.poll() is None:
             return
         self.close()
-        name = self.model_name or gguf_model_name(self.directory)
+        name = self.model_name
         started = time.monotonic()
         device, free = gguf_device(self.directory) if self.device is None else (self.device, None)
         command = [
@@ -135,6 +136,16 @@ class GGUFRunner:
         raise RuntimeError("GGUF server closed the stream before generation finished.")
 
     def _complete(self, image, tokens, on_text=None):
+        if self.model_name is None:
+            try:
+                self.model_name, self.t4_cli = gguf_model_selection(self.directory)
+            except FileNotFoundError:
+                if not gguf_executable(self.directory).is_file():
+                    raise RuntimeError("GGUF installation is incomplete. Run Update in Pinokio.") from None
+                # Previously installed Colab CLIs had no model marker.
+                self.model_name, self.t4_cli = GGUF_Q5, True
+        if self.t4_cli:
+            return _cli_generate(self.directory, self.model_name, image, tokens, on_text)
         started = time.monotonic()
         buffer = io.BytesIO()
         _prepare(image).save(buffer, format="PNG")
@@ -163,14 +174,10 @@ class GGUFRunner:
 
     def probe(self):
         # The second token exercises the one-token decode kernel after image prefill.
-        if not self._complete(Image.new("RGB", (32, 32), "white"), 2):
+        if not self._complete(Image.new("RGB", (32, 32), "white"), 2).strip():
             raise RuntimeError("The GGUF image and token decoding check returned no output.")
 
     def generate(self, image, on_text=None):
-        if self.model_name is None and not (self.directory / "model.txt").is_file():
-            if gguf_executable(self.directory).is_file():
-                return _legacy_generate(self.directory, image, on_text)
-            raise RuntimeError("GGUF installation is incomplete. Run Update in Pinokio.")
         return self._complete(image, 30000, on_text)
 
     def close(self):
@@ -196,18 +203,22 @@ class GGUFRunner:
             self.process = self.reader = self.port = self.marker = None
 
 
-def _legacy_generate(directory, image, on_text=None):
+def _cli_generate(directory, model, image, tokens, on_text):
+    started = time.monotonic()
     with TemporaryDirectory() as tmp, TemporaryFile() as diagnostics:
         prepared = Path(tmp) / "input.png"
         _prepare(image).save(prepared)
+        device, free = gguf_device(directory, legacy=True)
+        weights = gguf_weights_directory(directory, model, True) / model
         command = [
-            str(gguf_executable(directory)), "-m", str(directory / GGUF_Q5),
+            str(gguf_executable(directory)), "-m", str(weights),
             "--mmproj", str(directory / GGUF_PROJECTOR), "--image", str(prepared),
             "-p", " SVG:", "--chat-template", "deepseek-ocr", "--temp", "0",
-            "-n", "30000", "-c", "32768", "--flash-attn", "off", "-ngl", "99", "--no-warmup",
+            "-n", str(tokens), "-c", "32768", "--flash-attn", "off", "-ngl", "99", "--no-warmup",
+            "--device", device, "--mmproj-device", device, "-fit", "off",
         ]
-        if gguf_device(directory, legacy=True)[1] < GGUF_FULL_BATCH_MIB:
-            command.extend(["-b", "256", "-ub", "64", "-fit", "off"])
+        if free < GGUF_FULL_BATCH_MIB:
+            command.extend(["-b", "256", "-ub", "64"])
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=diagnostics, env=gguf_environment(directory)) as proc:
             decoder = codecs.getincrementaldecoder("utf-8")()
@@ -223,9 +234,16 @@ def _legacy_generate(directory, image, on_text=None):
                     if not data:
                         break
                 if proc.wait():
-                    diagnostics.seek(max(0, diagnostics.tell() - 4096))
-                    detail = diagnostics.read().decode("utf-8", errors="replace").strip()
+                    diagnostics.seek(0)
+                    log = diagnostics.read().decode("utf-8", errors="replace")
+                    memory = next((line[:512] for line in log.splitlines() if MEMORY_ERROR.search(line)), "")
+                    detail = (memory + "\n" + log[-4096:]).strip()
                     raise RuntimeError(f"GGUF conversion failed (exit {proc.returncode}). {detail}")
+                diagnostics.seek(max(0, diagnostics.tell() - 4096))
+                for line in diagnostics.read().decode("utf-8", errors="replace").splitlines():
+                    if re.search(r"\beval time\s*=", line):
+                        print(line.strip(), flush=True)
+                print(f"GGUF CLI {model} on {device}, request {time.monotonic() - started:.2f}s.", flush=True)
             finally:
                 if proc.poll() is None:
                     proc.kill()

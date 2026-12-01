@@ -10,16 +10,17 @@ This launcher adds a local browser interface to Baidu’s Unlimited-SVG model. B
 
 ## Will it run on my computer?
 
-| System | Default inference backend |
+| System | Inference backend |
 | --- | --- |
-| Apple Silicon Mac | 8-bit MLX. Install, conversion, download, Update and Reset have been tested on an M1 Max. |
-| Windows x64 or Linux x86-64 with supported NVIDIA CUDA | A GPU-accelerated llama.cpp server running Baidu's Unlimited-SVG model in GGUF format. The model stays loaded between images until you stop the app. |
+| Apple Silicon Mac | 8-bit MLX with Metal. Tested on an M1 Max. |
+| Windows x64 or Linux x86-64 with a native BF16 NVIDIA GPU | ComfyUI with the Nynxz Unlimited-SVG node. Includes RTX 30, 40 and 50 series, and Colab L4, A100 and H100 GPUs. |
+| Compatible x86-64 Linux Turing GPU, including Colab T4 | Published CUDA GGUF command-line runner. Requires compute capability 7.5, glibc 2.38+ and NVIDIA driver 580.65.06+. |
 
-**NVIDIA model selection** uses Pinokio’s GPU target and driver, then measures free VRAM on the CUDA device. The RTX 5080 uses Q8_0 with at least 9 GiB free. The T4 and other Turing cards use Q5_K_M with at least 7 GiB free. Other supported cards with 7 to under 9 GiB free also use Q5_K_M. Below 7 GiB free the installer tries Q4_K_M. If a model runs out of GPU memory during the installation check, the installer tries the next smaller model. Actual capacity depends on other applications using the GPU.
+**Modern NVIDIA GPUs** use one 6.21 GiB BF16 checkpoint with the tokenizer and vision encoder included. The launcher installs pinned ComfyUI and node code with prebuilt PyTorch wheels in an app-local environment. It uses ComfyUI's memory management and the node's chunked vision attention. The browser receives text as the model decodes it and displays each completed shape. The model stays loaded between requests. The node author reports a 7.24 GB peak on an RTX 5090. RTX 5080 timing and the memory available to a physical 8 GB card have not been measured here. [ComfyUI node and benchmarks](https://github.com/Nynxz/ComfyUI-UnlimitedSVG) · [Checkpoint](https://huggingface.co/nynxz/Unlimited-SVG)
 
-Install builds and caches the model author's pinned CUDA engine for your GPU architecture. T4 and RTX 5080 both use a CUDA 12.8 build when the installer provisions its own toolkit. On Windows, compilation uses the Visual Studio C++ tools supplied by Pinokio. The first build can take time and later installs reuse it on the same GPU architecture. This engine processes each image as a single 2048 × 2048 view. The installer runs a two-token image conversion with the selected model and vision projector before activating the backend. [Engine source](https://github.com/NairoDorian/llama.cpp/tree/3c21395dea93d2659d92e261558f7827ee690854) · [Q8, Q4 and vision projector](https://huggingface.co/Nairod785/Unlimited-SVG-GGUF/tree/5af350dc5e7b836ba2c0aafde1afc21fa713f354) · [Q5 weights](https://huggingface.co/Xylolabs/Unlimited-SVG-GGUF/tree/8c07179d6640d0fbd4c38e603d65e4a99ca2d3a2) · [Apple MLX model](https://huggingface.co/dennny123/Unlimited-SVG-mlx-8bit)
+**On Colab**, select a GPU runtime before running Install. A compatible T4 uses Q5_K_M with at least 7 GiB of free VRAM, otherwise Q4_K_M. Install tests the selected weights and retries Q4 on a Q5 allocation failure. The T4 runner loads the model for each conversion. It converted a 165 × 370 illustration in 36 seconds on a Colab T4, including loading. Detailed images can take longer. [T4 binary](https://huggingface.co/faisalhr1997/Unlimited-SVG-GGUF-Colab/tree/7897280dfdb1a55a54de95558ceda3ff5692aea9)
 
-On Colab, select an NVIDIA GPU runtime before running **Install**. A previous Q5 command-line build converted a 165 × 370 illustration on a Colab T4 in 36 seconds, including loading. The Windows RTX 5080 and the new resident CUDA engine still need device-specific timing measurements. The model generates SVG tokens sequentially, so detailed images can take longer even after the model is loaded.
+Fresh installs on other older NVIDIA configurations, AMD, Intel and CPU-only machines are unsupported. Previously installed FP8, FP16 or resident GGUF backends can still be started.
 
 ## Install and convert
 
@@ -28,13 +29,13 @@ On Colab, select an NVIDIA GPU runtime before running **Install**. A previous Q5
 3. Select **Start** and open **Open Web UI**. Drop an image onto **Original** or select **choose a file**, then **Convert**. The model loads on the first conversion. Once it begins producing shapes, the preview draws them as they arrive and a pen marks the current point.
 4. Compare both previews and select **Download SVG**. Select **Replace image** to convert another file.
 
-On NVIDIA, the model and projector downloads together range from about 2.8 GB (Q4) to 4.0 GB (Q8). When a separate toolkit is needed, the Linux CUDA 12.8 build tools add about 0.84 GB to download and occupy 2.5 GiB after installation. Allow additional space for compilation and package caches.
+Install uses Pinokio's selected GPU, CUDA visibility and the driver version. Modern NVIDIA installs download the matching PyTorch CUDA runtime, the ComfyUI dependencies and the checkpoint. The T4 install reuses available runtime libraries and fetches missing libraries as wheels. Both NVIDIA paths run an image-generation probe before activating the backend.
 
 The input limit is **20 MiB and 24 megapixels**. The converter processes images locally, preserves their aspect ratio on a square working canvas, and composites transparency over white.
 
 ## Update or reset
 
-Stop the app in Pinokio to access **Update** and **Reset**. Update pulls the configured tracking branch and runs the installer. An existing NVIDIA FP8 or FP16 installation switches to GGUF after the GPU image check succeeds. Reset removes the local model and Python environment. SVGs you saved to your Downloads folder stay there.
+Stop the app in Pinokio and select **Update** to pull the tracking branch and install the backend for the selected machine. **Reset** removes the app's local environments, engines and models. SVGs saved in your Downloads folder stay there.
 
 ## Local API
 
@@ -42,14 +43,14 @@ Use the URL Pinokio shows under **Open Web UI**. Replace port `12345` in the exa
 
 | Request | Response |
 | --- | --- |
-| `GET /api/status` | JSON with the active backend (`mlx`, `fp8`, `fp16`, or `gguf`) and a `busy` boolean. |
+| `GET /api/status` | JSON with the active backend (`mlx`, `comfy`, `gguf`, or an earlier `fp8` / `fp16` installation) and a `busy` boolean. |
 | `POST /api/convert` | Send the raw image bytes with a content length and a content type of `image/png`, `image/jpeg`, `image/webp`, or `application/octet-stream`. A successful response contains the SVG as `image/svg+xml`. |
 
 To follow a drawing as it is generated, add `Accept: application/x-ndjson` to the same POST. Each newline-delimited JSON record has a `text` field containing the next fragment of model output. The terminal record has either an `svg` field containing the complete validated drawing or an `error` field. Only the terminal SVG is ready to save.
 
 Errors include a JSON `error` message. HTTP 409 means another conversion is running. HTTP 422 means the model produced an incomplete or invalid drawing.
 
-On GGUF, the Pinokio terminal shows the loaded model and the time spent processing the image and prompt, the generated token count, decoding speed, and total request time.
+On the T4 GGUF path the Pinokio terminal prints the selected model, device and total request time.
 
 ### curl
 

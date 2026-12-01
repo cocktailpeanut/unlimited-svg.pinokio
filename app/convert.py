@@ -116,6 +116,12 @@ class Converter:
         self.processor = None
 
     def generate(self, image, on_text=None):
+        if self.kind == "comfy":
+            if self.model is None:
+                from comfy_runner import ComfyRunner
+                self.model = ComfyRunner(self.directory)
+            return extract_svg(self.model.generate(image, on_text))
+
         if self.kind == "gguf":
             if self.model is None:
                 from gguf_runner import GGUFRunner

@@ -47,6 +47,30 @@ print('<svg xmlns="http://www.w3.org/2000/svg"><text>' + str(compact) + '</text>
         self.free_mib.return_value = ("CUDA0", 14912)
         self.assertIn(b">False<", self.converter.generate(self.image))
 
+    def test_prebuilt_cli_probe_then_streams_persisted_q4_on_selected_device(self):
+        from gguf_runner import GGUFRunner
+        from setup_backend import GGUF_Q4
+        from t4_binary import REVISION
+
+        self.free_mib.return_value = ("CUDA1", 7000)
+        self.make_runner(f"""
+import sys
+from pathlib import Path
+args = sys.argv
+assert args[args.index('--device')+1] == args[args.index('--mmproj-device')+1] == 'CUDA1'
+assert Path(args[args.index('-m')+1]) == Path({str(self.directory)!r}) / {REVISION!r} / {GGUF_Q4!r}
+if args[args.index('-n')+1] == '2':
+    print('<svg')
+else:
+    assert args[args.index('-n')+1] == '30000'
+    print('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>')
+""")
+        GGUFRunner(self.directory, model_name=GGUF_Q4, t4_cli=True).probe()
+        (self.directory / "model.txt").write_text("t4-cli " + GGUF_Q4)
+        chunks = []
+        result = self.converter.generate(self.image, chunks.append)
+        self.assertEqual("".join(chunks).strip(), result.decode())
+
     def make_runner(self, source):
         self.executable.write_text(f"#!{sys.executable}\n" + source)
         self.executable.chmod(0o700)
@@ -99,7 +123,7 @@ class ResidentRunnerTests(unittest.TestCase):
         self.free = self.mock("gguf_device", return_value=("CUDA1", 7663))
         self.mock("server_executable", return_value=self.directory / "llama-server")
         self.mock("server_environment", return_value={})
-        self.mock("gguf_model_name", return_value="weights.gguf")
+        self.mock("gguf_model_selection", return_value=("weights.gguf", False))
         self.connect = self.mock("http.client.HTTPConnection", side_effect=self.connection)
         self.requests = []
         self.chunks = ['<svg xmlns="http://www.w3.org/2000/svg">', "<text>€</text></svg>"]
