@@ -6,55 +6,66 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from xml.etree import ElementTree
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 from setup_backend import MODELS, backend
+
+PREVIEW_INTERVAL = 0.12
 
 
 class ConversionError(Exception):
     pass
 
 
-class _SVGStreamer:
-    """Decode the pinned ByteLevel tokenizer as UTF-8 fragments become complete."""
+class _SVGPreview:
+    """Observe the greedy decoder's existing token history without changing its scores."""
 
-    def __init__(self, tokenizer, on_text):
+    def __init__(self, tokenizer, on_text, prompt_length):
         self.tokenizer = tokenizer
         self.on_text = on_text
-        self.skip_prompt = True
+        self.position = prompt_length
+        self.next_update = 0.0
         self.pending = []
-        self.partial_text = ""
+        self.printed = 0
 
-    def put(self, token_ids):
-        if self.skip_prompt:
-            self.skip_prompt = False
+    def __call__(self, input_ids, scores):
+        now = monotonic()
+        if now >= self.next_update and input_ids.shape[1] > self.position:
+            self.flush(input_ids)
+            self.next_update = now + PREVIEW_INTERVAL
+        return scores
+
+    def flush(self, input_ids, final=False):
+        tokens = self.pending.copy()
+        if input_ids.shape[1] > self.position:
+            new_ids = input_ids[0, self.position:].tolist()
+            self.position = input_ids.shape[1]
+            tokens.extend(i for i in new_ids if i != self.tokenizer.eos_token_id)
+        if not tokens:
             return
-        for token in token_ids.reshape(-1).tolist():
-            if token == self.tokenizer.eos_token_id:
-                continue
-            text = self.tokenizer.decode([token])
-            if self.pending:
-                combined = self.tokenizer.decode([*self.pending, token])
-                if combined == self.partial_text + text:
-                    # This token starts a new character. The preceding replacement
-                    # character is now final, even for genuinely invalid UTF-8.
-                    self.on_text(self.partial_text)
-                    self.pending.clear()
-                else:
-                    text = combined
-            if text.endswith("\ufffd"):
-                self.pending.append(token)
-                self.partial_text = text
-            else:
-                self.pending.clear()
-                if text:
-                    self.on_text(text)
-
-    def end(self):
-        if self.pending:
-            self.on_text(self.partial_text)
+        text = self.tokenizer.decode(tokens)
+        delta = text[self.printed:]
+        if not final and text.endswith("\ufffd"):
+            # ByteLevel may replace an incomplete UTF-8 suffix with one U+FFFD.
+            # At most three bytes can still belong to the unfinished character.
+            delta = delta[:-1]
+            self.pending = tokens[-3:]
+            self.printed = len(self.tokenizer.decode(self.pending)) - 1
+        else:
             self.pending.clear()
+            self.printed = 0
+        if delta:
+            self.on_text(delta)
+
+
+def _generate_with_preview(generate, tokenizer, on_text, inputs, **kwargs):
+    preview = _SVGPreview(tokenizer, on_text, inputs.shape[1])
+    kwargs["logits_processor"] = [*(kwargs.get("logits_processor") or []), preview]
+    ids = generate(inputs, **kwargs)
+    preview.flush(ids, final=True)
+    return ids
 
 
 def read_image(data):
@@ -130,8 +141,7 @@ class Converter:
             original_generate = self.model.generate
             try:
                 if on_text is not None:
-                    streamer = _SVGStreamer(self.processor, on_text)
-                    self.model.generate = partial(original_generate, streamer=streamer)
+                    self.model.generate = partial(_generate_with_preview, original_generate, self.processor, on_text)
                 raw, _, _ = infer_svg_text(self.model, self.processor, image, 30000)
             finally:
                 self.model.generate = original_generate

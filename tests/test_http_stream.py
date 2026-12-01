@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -74,3 +75,76 @@ class StreamTests(unittest.TestCase):
         with patch.object(self.server.converter, "generate", side_effect=generate):
             records = [json.loads(line) for line in self.post().read().splitlines()]
         self.assertEqual(records, [{"text": "<svg>"}, {"error": "Incomplete drawing"}])
+
+    def test_slow_writer_does_not_block_generation_or_lose_deltas(self):
+        writing = threading.Event()
+        resume = threading.Event()
+        generated = threading.Event()
+        chunks = ["<svg><text>"] + [f"{i}★ " for i in range(128)] + ["</text></svg>"]
+        svg = "".join(chunks)
+        record = self.server.Handler.record
+
+        def slow_record(handler, **fields):
+            if "text" in fields and not writing.is_set():
+                writing.set()
+                if not resume.wait(5):
+                    raise AssertionError("Test did not release the writer")
+            record(handler, **fields)
+
+        def generate(image, on_text):
+            on_text(chunks[0])
+            if not writing.wait(5):
+                raise AssertionError("Initial preview never reached the writer")
+            for chunk in chunks[1:]:
+                on_text(chunk)
+            generated.set()
+            return svg.encode()
+
+        with patch.object(self.server.Handler, "record", slow_record), \
+                patch.object(self.server.converter, "generate", side_effect=generate):
+            response = self.post()
+            try:
+                self.assertTrue(generated.wait(3), "Socket write held up inference")
+            finally:
+                resume.set()
+            records = [json.loads(line) for line in response.read().splitlines()]
+        self.assertEqual(records[-1], {"svg": svg})
+        self.assertEqual("".join(record["text"] for record in records[:-1]), svg)
+        self.assertEqual(len(records) - 1, 2, "The burst queued behind the first write should flush together")
+
+    def test_disconnect_holds_busy_until_model_unwinds_then_allows_reuse(self):
+        cancelling = threading.Event()
+        finish_cleanup = threading.Event()
+        cleaned_up = threading.Event()
+        svg = "<svg/>"
+
+        def generate(image, on_text):
+            if cleaned_up.is_set():
+                return svg.encode()
+            deadline = time.monotonic() + 5
+            try:
+                while time.monotonic() < deadline:
+                    on_text("x")
+                    time.sleep(0.01)
+                raise AssertionError("Disconnected generation kept running")
+            except BrokenPipeError:
+                cancelling.set()
+                finish_cleanup.wait(5)
+                cleaned_up.set()
+                raise
+
+        with patch.object(self.server.converter, "generate", side_effect=generate):
+            response = self.post()
+            self.assertIn("text", json.loads(response.readline()))
+            response.close()
+            try:
+                self.assertTrue(cancelling.wait(4), "Worker never saw the disconnect")
+                self.assertEqual(self.post().status, 409)
+            finally:
+                finish_cleanup.set()
+            self.assertTrue(cleaned_up.wait(3))
+            self.assertTrue(self.server.busy.acquire(timeout=3), "Request never released the GPU")
+            self.server.busy.release()
+            retry = self.post()
+            self.assertEqual(retry.status, 200)
+            self.assertEqual(json.loads(retry.read()), {"svg": svg})

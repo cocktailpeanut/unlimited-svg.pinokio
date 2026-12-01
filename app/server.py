@@ -3,7 +3,7 @@ import json
 import os
 import sys
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
-from convert import ConversionError, Converter, read_image
+from convert import PREVIEW_INTERVAL, ConversionError, Converter, read_image
 
 STATIC = Path(__file__).resolve().parent / "static"
 ASSETS = {
@@ -63,6 +63,35 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(fields, ensure_ascii=False).encode("utf-8") + b"\n")
         self.wfile.flush()
 
+    def stream_image(self, image):
+        pending = []
+        lock = Lock()
+        closed = False
+
+        def collect(text):
+            with lock:
+                if closed:
+                    raise BrokenPipeError("Preview client disconnected")
+                pending.append(text)
+
+        generation = worker.submit(converter.generate, image, collect)
+        try:
+            while True:
+                done, _ = wait((generation,), timeout=PREVIEW_INTERVAL)
+                with lock:
+                    batch, pending = pending, []
+                # Only the HTTP thread touches the socket. The worker can keep
+                # generating while this batch is sent, even to a slow client.
+                if batch:
+                    self.record(text="".join(batch))
+                if done:
+                    return generation.result()
+        finally:
+            with lock:
+                closed = True
+            # On disconnect, let the worker unwind before releasing the GPU.
+            wait((generation,))
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/status":
@@ -109,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             self.headers_for(200, "application/x-ndjson; charset=utf-8")
         try:
             if streaming:
-                svg = worker.submit(converter.generate, image, lambda delta: self.record(text=delta)).result()
+                svg = self.stream_image(image)
                 self.record(svg=svg.decode("utf-8"))
             else:
                 svg = worker.submit(converter.generate, image).result()
