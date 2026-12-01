@@ -1,0 +1,18 @@
+{
+  "title": "Unlimited SVG",
+  "description": "Local image-to-SVG conversion. Apple Silicon on macOS, or an FP8-capable NVIDIA GPU on Windows and Linux x64.",
+  "icon": "app/static/mark.svg",
+  "platform": [
+    "darwin",
+    "win32",
+    "linux"
+  ],
+  "arch": [
+    "arm64",
+    "x64"
+  ],
+  "gpu": [
+    "apple",
+    "nvidia"
+  ]
+}

@@ -1,0 +1,17 @@
+ENVIRONMENT
+node_modules
+venv
+.env
+.*
+~*
+/logs/
+/cache/
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/QWEN.md
+/SPEC.md
+/app/env/
+/app/models/
+__pycache__/
+!/.gitignore
