@@ -1,6 +1,8 @@
 """Local image preparation and image-to-SVG inference."""
 import re
 import sys
+from contextlib import closing
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +14,47 @@ from setup_backend import MODELS, backend
 
 class ConversionError(Exception):
     pass
+
+
+class _SVGStreamer:
+    """Decode the pinned ByteLevel tokenizer as UTF-8 fragments become complete."""
+
+    def __init__(self, tokenizer, on_text):
+        self.tokenizer = tokenizer
+        self.on_text = on_text
+        self.skip_prompt = True
+        self.pending = []
+        self.partial_text = ""
+
+    def put(self, token_ids):
+        if self.skip_prompt:
+            self.skip_prompt = False
+            return
+        for token in token_ids.reshape(-1).tolist():
+            if token == self.tokenizer.eos_token_id:
+                continue
+            text = self.tokenizer.decode([token])
+            if self.pending:
+                combined = self.tokenizer.decode([*self.pending, token])
+                if combined == self.partial_text + text:
+                    # This token starts a new character. The preceding replacement
+                    # character is now final, even for genuinely invalid UTF-8.
+                    self.on_text(self.partial_text)
+                    self.pending.clear()
+                else:
+                    text = combined
+            if text.endswith("\ufffd"):
+                self.pending.append(token)
+                self.partial_text = text
+            else:
+                self.pending.clear()
+                if text:
+                    self.on_text(text)
+
+    def end(self):
+        if self.pending:
+            self.on_text(self.partial_text)
+            self.pending.clear()
 
 
 def read_image(data):
@@ -61,7 +104,7 @@ class Converter:
         self.model = None
         self.processor = None
 
-    def generate(self, image):
+    def generate(self, image, on_text=None):
         if self.model is None:
             sys.path.insert(0, str(self.directory))
             if self.kind == "mlx":
@@ -71,15 +114,27 @@ class Converter:
                 self.model, self.processor = load(str(self.directory))
             else:
                 from transformers import AutoTokenizer
-                from experiment import chunk_vision_attention, load_model
+                from experiment import chunk_vision_attention
                 tokenizer = AutoTokenizer.from_pretrained(self.directory, trust_remote_code=True)
-                model, _ = load_model("fp8", self.directory / "model.safetensors")
+                if self.kind == "fp16":
+                    from fp16 import load_fp16
+                    model = load_fp16(self.directory)
+                else:
+                    from experiment import load_model
+                    model, _ = load_model("fp8", self.directory / "model.safetensors")
                 chunk_vision_attention(model, 512)
                 self.model, self.processor = model, tokenizer
 
-        if self.kind == "fp8":
+        if self.kind in ("fp8", "fp16"):
             from experiment import infer_svg_text
-            raw, _, _ = infer_svg_text(self.model, self.processor, image, 30000)
+            original_generate = self.model.generate
+            try:
+                if on_text is not None:
+                    streamer = _SVGStreamer(self.processor, on_text)
+                    self.model.generate = partial(original_generate, streamer=streamer)
+                raw, _, _ = infer_svg_text(self.model, self.processor, image, 30000)
+            finally:
+                self.model.generate = original_generate
         else:
             from mlx_vlm import stream_generate
             with TemporaryDirectory() as tmp:
@@ -91,5 +146,12 @@ class Converter:
                     image_size=2048, base_size=2048, cropping=False, inference_mode=False,
                     max_tokens=30000, temperature=0.0,
                 )
-                raw = "".join(chunk.text for chunk in chunks)
+                parts = []
+                with closing(chunks):
+                    for chunk in chunks:
+                        if chunk.text:
+                            parts.append(chunk.text)
+                            if on_text is not None:
+                                on_text(chunk.text)
+                raw = "".join(parts)
         return extract_svg(raw)

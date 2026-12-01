@@ -19,24 +19,38 @@ ASSETS = {
     "/index.html": "text/html; charset=utf-8",
     "/style.css": "text/css; charset=utf-8",
     "/ui.js": "text/javascript; charset=utf-8",
+    "/live-preview.js": "text/javascript; charset=utf-8",
     "/mark.svg": "image/svg+xml",
     "/geist.woff2": "font/woff2",
 }
 MAX_BYTES = 20 * 1024 * 1024
-converter = Converter()
+try:
+    converter = Converter()
+except RuntimeError as exc:
+    if __name__ == "__main__":
+        sys.exit(f"Error: {exc}")
+    raise
 worker = ThreadPoolExecutor(max_workers=1)
 busy = Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send(self, status, body, mime):
+    def headers_for(self, status, mime, length=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
+        if length is None:
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        else:
+            self.send_header("Content-Length", str(length))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-transform")
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'")
         self.end_headers()
+
+    def send(self, status, body, mime):
+        self.headers_for(status, mime, len(body))
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -44,6 +58,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, **fields):
         self.send(status, json.dumps(fields).encode(), "application/json")
+
+    def record(self, **fields):
+        self.wfile.write(json.dumps(fields, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.wfile.flush()
 
     def do_GET(self):
         path = urlsplit(self.path).path
@@ -77,23 +95,43 @@ class Handler(BaseHTTPRequestHandler):
                 image = read_image(self.rfile.read(size))
             except (ValueError, TimeoutError) as exc:
                 return self.reply(400, error=str(exc))
-            svg = worker.submit(converter.generate, image).result()
-            self.send(200, svg, "image/svg+xml")
-        except ConversionError as exc:
-            self.reply(422, error=str(exc))
-        except Exception as exc:
-            traceback.print_exc()
-            if "out of memory" in str(exc).lower():
-                self.reply(503, error="GPU memory is full. Close other GPU apps and retry with a simpler image.")
-            else:
-                self.reply(500, error="Conversion failed. Check the Pinokio terminal for details.")
+            self.convert_image(image)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            # A preview client closed during generation. The worker unwinds
+            # before releasing the lock so another request can reuse the model.
+            pass
         finally:
             busy.release()
 
+    def convert_image(self, image):
+        streaming = "application/x-ndjson" in self.headers.get("Accept", "").lower()
+        if streaming:
+            self.headers_for(200, "application/x-ndjson; charset=utf-8")
+        try:
+            if streaming:
+                svg = worker.submit(converter.generate, image, lambda delta: self.record(text=delta)).result()
+                self.record(svg=svg.decode("utf-8"))
+            else:
+                svg = worker.submit(converter.generate, image).result()
+                self.send(200, svg, "image/svg+xml")
+            return
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            raise
+        except ConversionError as exc:
+            code, error = 422, str(exc)
+        except Exception as exc:
+            traceback.print_exc()
+            if "out of memory" in str(exc).lower():
+                code, error = 503, "GPU memory is full. Close other GPU apps and retry with a simpler image."
+            else:
+                code, error = 500, "Conversion failed. Check the Pinokio terminal for details."
+        if streaming:
+            self.record(error=error)
+        else:
+            self.reply(code, error=error)
+
 
 if __name__ == "__main__":
-    if not (Path(sys.prefix) / "ready").is_file():
-        sys.exit("Error: Run Install in Pinokio before starting Unlimited SVG.")
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         print(f"http://127.0.0.1:{server.server_port}", flush=True)
         server.serve_forever()

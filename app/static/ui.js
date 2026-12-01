@@ -5,13 +5,14 @@ const fileInput = byId("file");
 const pick = byId("pick");
 const replace = byId("replace");
 const original = byId("original");
-const preview = byId("vector");
+let preview = byId("vector");
 const convert = byId("convert");
 const download = byId("download");
 const statusLine = byId("status");
 let sourceFile = null;
 let sourceUrl = "";
 let resultUrl = "";
+let partialUrl = "";
 let converting = false;
 let selection = 0;
 let pendingImage = false;
@@ -31,11 +32,22 @@ function clearResult() {
   preview.hidden = true;
   preview.removeAttribute("src");
   URL.revokeObjectURL(resultUrl);
+  URL.revokeObjectURL(partialUrl);
   resultUrl = "";
+  partialUrl = "";
   byId("placeholder").hidden = false;
   byId("empty-label").textContent = "Your vector will appear here";
   byId("result-meta").textContent = "";
   byId("result-detail").textContent = "Editable SVG";
+}
+
+function showVector(image) {
+  image.id = preview.id;
+  image.className = preview.className;
+  image.alt = preview.alt;
+  preview.replaceWith(image);
+  preview = image;
+  byId("placeholder").hidden = true;
 }
 
 function size(bytes) {
@@ -109,6 +121,76 @@ for (const eventName of ["dragenter", "dragover", "dragleave", "drop"]) {
 window.addEventListener("dragover", (event) => event.preventDefault());
 window.addEventListener("drop", (event) => event.preventDefault());
 
+async function readDrawing(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let text = "";
+  let lastFrame = "";
+  let timer = 0;
+  let finished = false;
+
+  function schedulePreview() {
+    if (timer || finished) return;
+    timer = setTimeout(async () => {
+      const length = text.length;
+      let url = "";
+      try {
+        const frame = livePreviewSVG(text);
+        if (!frame || frame === lastFrame) return;
+        lastFrame = frame;
+        url = URL.createObjectURL(new Blob([frame], { type: "image/svg+xml" }));
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        if (finished) return;
+        const previous = partialUrl;
+        partialUrl = url;
+        url = "";
+        showVector(image);
+        if (!previous) byId("result-detail").textContent = "Drawing live…";
+        URL.revokeObjectURL(previous);
+      } catch {
+        // Keep the previous drawing if the browser cannot paint this partial SVG.
+      } finally {
+        if (url) URL.revokeObjectURL(url);
+        timer = 0;
+        if (text.length !== length) schedulePreview();
+      }
+    }, 120);
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let event;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          throw new Error("The app sent an incomplete drawing update. Try again.");
+        }
+        if (typeof event.error === "string") throw new Error(event.error);
+        if (typeof event.svg === "string") return new Blob([event.svg], { type: "image/svg+xml" });
+        if (typeof event.text === "string" && event.text.length) {
+          text += event.text;
+          schedulePreview();
+        }
+      }
+      if (done) throw new Error("The connection ended before the SVG was complete. Try again.");
+    }
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 convert.onclick = async () => {
   if (convert.disabled) return;
   converting = true;
@@ -124,19 +206,23 @@ convert.onclick = async () => {
   try {
     const response = await fetch("/api/convert", {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: { "Content-Type": "application/octet-stream", Accept: "application/x-ndjson" },
       body: sourceFile,
     });
     if (!response.ok) {
       const reason = await response.json().catch(() => ({}));
       throw new Error(reason.error || "Conversion failed. Try again.");
     }
-    const svg = await response.blob();
+    const svg = response.headers.get("Content-Type")?.startsWith("image/svg+xml")
+      ? await response.blob()
+      : await readDrawing(response);
     resultUrl = URL.createObjectURL(svg);
-    preview.src = resultUrl;
-    await preview.decode();
-    preview.hidden = false;
-    byId("placeholder").hidden = true;
+    const image = new Image();
+    image.src = resultUrl;
+    await image.decode();
+    showVector(image);
+    URL.revokeObjectURL(partialUrl);
+    partialUrl = "";
     byId("result-meta").textContent = size(svg.size);
     byId("result-detail").textContent =
       "Converted in " + ((performance.now() - start) / 1000).toFixed(1) + " s";
@@ -169,6 +255,6 @@ download.onclick = () => {
 fetch("/api/status")
   .then((r) => r.json())
   .then((info) => {
-    byId("engine").textContent = info.backend === "mlx" ? "Apple MLX · 8-bit" : "NVIDIA CUDA · FP8";
+    byId("engine").textContent = info.backend === "mlx" ? "Apple MLX · 8-bit" : `NVIDIA CUDA · ${info.backend.toUpperCase()}`;
   })
   .catch(() => status("Could not reach the local app. Check the Pinokio terminal.", true));
