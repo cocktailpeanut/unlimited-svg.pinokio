@@ -1,0 +1,103 @@
+name: Package GGUF vision library
+on:
+  push:
+    branches: [prebuilt-gguf-b12904]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            asset: llama-b12904-bin-win-cpu-x64.zip
+            sha: e5472c2ae40d69120092f1b36dbc0aebdf2ec48ca670e8d6adb62bca368d174e
+            library: mtmd-win-x64.dll
+          - os: ubuntu-22.04
+            asset: llama-b12904-bin-ubuntu-x64.tar.gz
+            sha: dfd0b9b20996157d7a783b2bbe54462fdeb6544de0136769f931f05cd1cbfa65
+            library: libmtmd-linux-x64.so
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b7a59f3f549a0cba650b8f421ead77e00e184410
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NairoDorian/llama.cpp
+          ref: 3c21395dea93d2659d92e261558f7827ee690854
+          path: model
+          sparse-checkout: tools/mtmd
+          persist-credentials: false
+      - name: Add the pinned Unlimited-SVG projector implementation
+        run: |
+          for file in models/deepseekocr.cpp mtmd-image.cpp mtmd-model.cpp mtmd.cpp; do
+            cp "model/tools/mtmd/$file" "engine/tools/mtmd/$file"
+          done
+      - name: Build the shared vision library
+        run: |
+          cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_MTMD=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+          cmake --build build --config Release --target mtmd --parallel 4
+      - name: Load the library with the released b12904 server
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA: ${{ matrix.sha }}
+          LIBRARY: ${{ matrix.library }}
+        run: |
+          curl -fLsS --retry 3 -o "$ASSET" "https://github.com/ggml-org/llama.cpp/releases/download/b12904/$ASSET"
+          echo "$SHA  $ASSET" | sha256sum -c -
+          mkdir -p stock package
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            unzip -q "$ASSET" -d stock
+            cp build/bin/Release/mtmd.dll "package/$LIBRARY"
+            target=$(find stock -iname mtmd.dll -print -quit)
+            cp "package/$LIBRARY" "$target"
+            server=$(find stock -name llama-server.exe -print -quit)
+          else
+            tar xf "$ASSET" -C stock
+            cp -L build/bin/libmtmd.so "package/$LIBRARY"
+            target=$(find stock -name libmtmd.so.1 -print -quit)
+            cp --remove-destination "package/$LIBRARY" "$target"
+            server=$(find stock -name llama-server -print -quit)
+            export LD_LIBRARY_PATH=$(dirname "$server")
+            ldd -r "$target" | tee deps.log
+            if grep -E 'undefined symbol|not found' deps.log; then exit 1; fi
+          fi
+          "$server" --version
+          cp engine/LICENSE package/LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.library }}
+          path: package/
+      - name: Test the released CLI with the production image projector on CPU
+        run: |
+          base=https://huggingface.co/Nairod785/Unlimited-SVG-GGUF/resolve/5af350dc5e7b836ba2c0aafde1afc21fa713f354
+          curl -fLsS --retry 3 -o image.gguf "$base/mmproj-Unlimited-SVG-BF16.gguf"
+          curl -fLsS --retry 3 -o model.gguf "$base/Unlimited-SVG-Q4_K_M.gguf"
+          python - <<'PY'
+          import struct, zlib
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+          size = 2048
+          with open("input.png", "wb") as out:
+              out.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff"*size*3)*size)) + chunk(b"IEND", b""))
+          PY
+          cli=$(find stock \( -name llama-mtmd-cli -o -name llama-mtmd-cli.exe \) -print -quit)
+          if [[ "$RUNNER_OS" != Windows ]]; then export LD_LIBRARY_PATH=$(dirname "$cli"); fi
+          "$cli" -m model.gguf --mmproj image.gguf --image input.png -p " SVG:" \
+            --chat-template deepseek-ocr -ngl 0 --no-mmproj-offload --no-warmup -c 4096 -n 2 --temp 0 > generated.txt
+          cat generated.txt
+          grep -F '<' generated.txt
