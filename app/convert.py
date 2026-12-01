@@ -116,6 +116,12 @@ class Converter:
         self.processor = None
 
     def generate(self, image, on_text=None):
+        if self.kind == "gguf":
+            if self.model is None:
+                from gguf_runner import GGUFRunner
+                self.model = GGUFRunner(self.directory)
+            return extract_svg(self.model.generate(image, on_text))
+
         if self.model is None:
             sys.path.insert(0, str(self.directory))
             if self.kind == "mlx":
@@ -124,8 +130,11 @@ class Converter:
                 sam_chunked_attention.apply()
                 self.model, self.processor = load(str(self.directory))
             else:
+                from torch.cuda import get_device_name
                 from transformers import AutoTokenizer
                 from experiment import chunk_vision_attention
+                load_started = monotonic()
+                print(f"Loading {self.kind.upper()} on {get_device_name()}.", flush=True)
                 tokenizer = AutoTokenizer.from_pretrained(self.directory, trust_remote_code=True)
                 if self.kind == "fp16":
                     from fp16 import load_fp16
@@ -135,6 +144,7 @@ class Converter:
                     model, _ = load_model("fp8", self.directory / "model.safetensors")
                 chunk_vision_attention(model, 512)
                 self.model, self.processor = model, tokenizer
+                print(f"Model loaded in {monotonic() - load_started:.1f}s.", flush=True)
 
         if self.kind in ("fp8", "fp16"):
             from experiment import infer_svg_text
@@ -142,7 +152,10 @@ class Converter:
             try:
                 if on_text is not None:
                     self.model.generate = partial(_generate_with_preview, original_generate, self.processor, on_text)
-                raw, _, _ = infer_svg_text(self.model, self.processor, image, 30000)
+                raw, tokens, seconds = infer_svg_text(self.model, self.processor, image, 30000)
+                mode = "live preview" if on_text is not None else "final SVG only"
+                print(f"{self.kind.upper()} ({mode}) generated {tokens:,} tokens in {seconds:.1f}s "
+                      f"including image encoding.", flush=True)
             finally:
                 self.model.generate = original_generate
         else:

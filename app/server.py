@@ -13,6 +13,7 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 from convert import PREVIEW_INTERVAL, ConversionError, Converter, read_image
+from setup_backend import MEMORY_ERROR
 
 STATIC = Path(__file__).resolve().parent / "static"
 ASSETS = {
@@ -150,8 +151,8 @@ class Handler(BaseHTTPRequestHandler):
             code, error = 422, str(exc)
         except Exception as exc:
             traceback.print_exc()
-            if "out of memory" in str(exc).lower():
-                code, error = 503, "GPU memory is full. Close other GPU apps and retry with a simpler image."
+            if MEMORY_ERROR.search(str(exc)):
+                code, error = 503, "GPU memory is full. Close other GPU apps and retry."
             else:
                 code, error = 500, "Conversion failed. Check the Pinokio terminal for details."
         if streaming:

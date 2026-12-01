@@ -1,5 +1,6 @@
 """Load Baidu's original Unlimited-SVG weights for GPUs that use FP16."""
 import shutil
+from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -39,6 +40,7 @@ def _empty_model(directory):
 
 
 def load_fp16(directory):
+    low_memory = torch.cuda.mem_get_info()[0] < 9 * 2**30
     model = _empty_model(directory).eval().requires_grad_(False)
     # This deterministic position buffer is initialized by the architecture and
     # is the one persistent entry Baidu omits from its single-shard checkpoint.
@@ -52,4 +54,15 @@ def load_fp16(directory):
                 model, name, "cuda", value=shard.get_tensor(name), dtype=torch.float16, clear_cache=False
             )
     # Non-checkpoint buffers, including RotaryEmbedding's caches, start on CPU.
+    if low_memory:
+        original_generate = model.generate
+
+        @wraps(original_generate)
+        def generate(*args, **kwargs):
+            # Greedy decoding consumes only the last position. Keep the original
+            # head projection and discard earlier rows before the FP32 cast/copy.
+            with model.lm_head.register_forward_hook(lambda head, inputs, scores: scores[:, -1:, :]):
+                return original_generate(*args, **kwargs)
+
+        model.generate = generate
     return model.cuda()

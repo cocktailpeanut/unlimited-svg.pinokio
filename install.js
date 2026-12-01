@@ -6,6 +6,7 @@ module.exports = {
       path: "app",
       venv: "env",
       venv_python: "3.12",
+      build: true,
       env: {
         SVG_GPU: "{{gpu}}",
         SVG_GPU_TARGET: "{{kernel.gpu_target || ''}}",

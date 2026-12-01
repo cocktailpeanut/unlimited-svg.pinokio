@@ -1,6 +1,6 @@
 {
   "title": "Unlimited SVG",
-  "description": "Local image-to-SVG conversion with Apple MLX on macOS or NVIDIA FP16 and FP8 on Windows and Linux x64.",
+  "description": "Local image-to-SVG conversion with Apple MLX on macOS or NVIDIA CUDA on Windows and Linux x64.",
   "icon": "app/static/mark.svg",
   "platform": [
     "darwin",
